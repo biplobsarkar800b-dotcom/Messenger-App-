@@ -1,0 +1,1688 @@
+name: global_video_app
+description: Global video app with Firebase Auth, Firestore, and Storage.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  firebase_core: ^3.6.0
+  firebase_auth: ^5.3.1
+  cloud_firestore: ^5.4.4
+  firebase_storage: ^12.3.2
+  google_sign_in: ^6.2.1
+  flutter_facebook_auth: ^7.1.1
+  video_player: ^2.9.2
+  image_picker: ^1.1.2
+  video_compress_next: ^1.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: trueimport 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'screens/login_screen.dart';
+import 'screens/home_screen.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  runApp(const GlobalVideoApp());
+}
+
+class GlobalVideoApp extends StatelessWidget {
+  const GlobalVideoApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'Global Video App',
+      theme: ThemeData.dark(),
+      home: StreamBuilder<User?>(
+        stream: FirebaseAuth.instance.authStateChanges(),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          }
+          if (snapshot.hasData && snapshot.data != null) {
+            return const HomeScreen();
+          }
+          return const LoginScreen();
+        },
+      ),
+    );
+  }
+}import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter_facebook_auth/flutter_facebook_auth.dart';
+import 'package:google_sign_in/google_sign_in.dart';
+
+class AuthService {
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  Future<void> _saveUserIfNew(User user, {String? fallbackName}) async {
+    final docRef = _firestore.collection('users').doc(user.uid);
+    final doc = await docRef.get();
+
+    if (!doc.exists) {
+      await docRef.set({
+        'uid': user.uid,
+        'username': user.displayName ?? fallbackName ?? 'New User',
+        'email': user.email ?? '',
+        'phone': user.phoneNumber ?? '',
+        'profilePic': user.photoURL ?? '',
+        'followersCount': 0,
+        'followingCount': 0,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    }
+  }
+
+  Future<User?> signInWithGoogle() async {
+    try {
+      final GoogleSignInAccount? googleUser = await GoogleSignIn().signIn();
+      if (googleUser == null) return null;
+
+      final GoogleSignInAuthentication googleAuth =
+          await googleUser.authentication;
+
+      final OAuthCredential credential = GoogleAuthProvider.credential(
+        accessToken: googleAuth.accessToken,
+        idToken: googleAuth.idToken,
+      );
+
+      final UserCredential userCredential =
+          await _auth.signInWithCredential(credential);
+      if (userCredential.user != null) {
+        await _saveUserIfNew(userCredential.user!);
+      }
+      return userCredential.user;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<User?> signInWithFacebook() async {
+    try {
+      final LoginResult result = await FacebookAuth.instance.login();
+      if (result.status == LoginStatus.success && result.accessToken != null) {
+        final OAuthCredential credential = FacebookAuthProvider.credential(
+          result.accessToken!.tokenString,
+        );
+        final UserCredential userCredential =
+            await _auth.signInWithCredential(credential);
+        if (userCredential.user != null) {
+          await _saveUserIfNew(userCredential.user!, fallbackName: 'FB User');
+        }
+        return userCredential.user;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> sendOTP({
+    required String phoneNumber,
+    required Function(String verificationId) onCodeSent,
+    required Function(String error) onError,
+    required Function(User? user) onVerified,
+  }) async {
+    await _auth.verifyPhoneNumber(
+      phoneNumber: phoneNumber,
+      timeout: const Duration(seconds: 60),
+      verificationCompleted: (PhoneAuthCredential credential) async {
+        final userCred = await _auth.signInWithCredential(credential);
+        if (userCred.user != null) {
+          await _saveUserIfNew(userCred.user!, fallbackName: 'Phone User');
+        }
+        onVerified(userCred.user);
+      },
+      verificationFailed: (FirebaseAuthException e) {
+        onError(e.message ?? 'OTP পাঠানো যায়নি');
+      },
+      codeSent: (String verificationId, int? resendToken) {
+        onCodeSent(verificationId);
+      },
+      codeAutoRetrievalTimeout: (String verificationId) {},
+    );
+  }
+
+  Future<User?> verifyOTP({
+    required String verificationId,
+    required String smsCode,
+  }) async {
+    try {
+      final credential = PhoneAuthProvider.credential(
+        verificationId: verificationId,
+        smsCode: smsCode,
+      );
+      final userCred = await _auth.signInWithCredential(credential);
+      if (userCred.user != null) {
+        await _saveUserIfNew(userCred.user!, fallbackName: 'Phone User');
+      }
+      return userCred.user;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> signOut() async {
+    await GoogleSignIn().signOut();
+    await FacebookAuth.instance.logOut();
+    await _auth.signOut();
+  }
+}import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+class VideoInteractionService {
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+
+  Stream<bool> isLikedStream(String videoId) {
+    final uid = _auth.currentUser?.uid;
+    if (uid == null) return Stream.value(false);
+
+    return _firestore
+        .collection('videos')
+        .doc(videoId)
+        .collection('likes')
+        .doc(uid)
+        .snapshots()
+        .map((doc) => doc.exists);
+  }
+
+  Future<void> toggleLike(String videoId) async {
+    final user = _auth.currentUser;
+    if (user == null) return;
+
+    final videoRef = _firestore.collection('videos').doc(videoId);
+    final likeRef = videoRef.collection('likes').doc(user.uid);
+
+    await _firestore.runTransaction((transaction) async {
+      final likeSnapshot = await transaction.get(likeRef);
+
+      if (likeSnapshot.exists) {
+        transaction.delete(likeRef);
+        transaction.update(videoRef, {
+          'likesCount': FieldValue.increment(-1),
+        });
+      } else {
+        transaction.set(likeRef, {
+          'userId': user.uid,
+          'likedAt': FieldValue.serverTimestamp(),
+        });
+        transaction.update(videoRef, {
+          'likesCount': FieldValue.increment(1),
+        });
+      }
+    });
+  }
+
+  Future<void> addComment({
+    required String videoId,
+    required String text,
+  }) async {
+    final user = _auth.currentUser;
+    final trimmed = text.trim();
+    if (user == null || trimmed.isEmpty) return;
+
+    final videoRef = _firestore.collection('videos').doc(videoId);
+    final commentRef = videoRef.collection('comments').doc();
+
+    final displayName = user.displayName ??
+        (user.phoneNumber != null && user.phoneNumber!.isNotEmpty
+            ? user.phoneNumber!
+            : 'User');
+
+    await _firestore.runTransaction((transaction) async {
+      transaction.set(commentRef, {
+        'commentId': commentRef.id,
+        'userId': user.uid,
+        'userName': displayName,
+        'text': trimmed,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      transaction.update(videoRef, {
+        'commentsCount': FieldValue.increment(1),
+      });
+    });
+  }
+
+  Stream<QuerySnapshot> commentsStream(String videoId) {
+    return _firestore
+        .collection('videos')
+        .doc(videoId)
+        .collection('comments')
+        .orderBy('createdAt', descending: true)
+        .snapshots();
+  }
+}import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+class FollowService {
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+
+  String? get currentUserId => _auth.currentUser?.uid;
+
+  Stream<bool> isFollowingStream(String targetUserId) {
+    final uid = currentUserId;
+    if (uid == null || uid == targetUserId) {
+      return Stream.value(false);
+    }
+
+    return _firestore
+        .collection('users')
+        .doc(targetUserId)
+        .collection('followers')
+        .doc(uid)
+        .snapshots()
+        .map((doc) => doc.exists);
+  }
+
+  Future<void> toggleFollow(String targetUserId) async {
+    final uid = currentUserId;
+    if (uid == null || uid == targetUserId) return;
+
+    final currentUserRef = _firestore.collection('users').doc(uid);
+    final targetUserRef = _firestore.collection('users').doc(targetUserId);
+
+    final followerDocRef = targetUserRef.collection('followers').doc(uid);
+    final followingDocRef =
+        currentUserRef.collection('following').doc(targetUserId);
+
+    await _firestore.runTransaction((transaction) async {
+      final followerSnap = await transaction.get(followerDocRef);
+      final targetSnap = await transaction.get(targetUserRef);
+      final currentSnap = await transaction.get(currentUserRef);
+
+      if (!targetSnap.exists || !currentSnap.exists) return;
+
+      if (followerSnap.exists) {
+        transaction.delete(followerDocRef);
+        transaction.delete(followingDocRef);
+        transaction.update(targetUserRef, {
+          'followersCount': FieldValue.increment(-1),
+        });
+        transaction.update(currentUserRef, {
+          'followingCount': FieldValue.increment(-1),
+        });
+      } else {
+        transaction.set(followerDocRef, {
+          'followerId': uid,
+          'followedAt': FieldValue.serverTimestamp(),
+        });
+        transaction.set(followingDocRef, {
+          'followingId': targetUserId,
+          'followedAt': FieldValue.serverTimestamp(),
+        });
+        transaction.update(targetUserRef, {
+          'followersCount': FieldValue.increment(1),
+        });
+        transaction.update(currentUserRef, {
+          'followingCount': FieldValue.increment(1),
+        });
+      }
+    });
+  }
+}import 'dart:io';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:image_picker/image_picker.dart';
+
+class ProfileUpdateService {
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final FirebaseStorage _storage = FirebaseStorage.instance;
+  final ImagePicker _picker = ImagePicker();
+
+  Future<File?> pickProfileImage() async {
+    final XFile? picked = await _picker.pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 75,
+    );
+    if (picked == null) return null;
+    return File(picked.path);
+  }
+
+  Future<void> updateProfile({
+    required String newUsername,
+    File? newImageFile,
+    String? currentPhotoUrl,
+  }) async {
+    final user = _auth.currentUser;
+    if (user == null) {
+      throw Exception('ইউজার লগইন করা নেই');
+    }
+
+    final trimmedName = newUsername.trim();
+    if (trimmedName.isEmpty) {
+      throw Exception('নাম খালি রাখা যাবে না');
+    }
+
+    String photoUrl = currentPhotoUrl ?? user.photoURL ?? '';
+
+    if (newImageFile != null) {
+      final ref = _storage.ref().child('users/${user.uid}/avatar.jpg');
+      await ref.putFile(
+        newImageFile,
+        SettableMetadata(contentType: 'image/jpeg'),
+      );
+      photoUrl = await ref.getDownloadURL();
+    }
+
+    await user.updateDisplayName(trimmedName);
+    if (photoUrl.isNotEmpty) {
+      await user.updatePhotoURL(photoUrl);
+    }
+    await user.reload();
+
+    await _firestore.collection('users').doc(user.uid).set(
+      {
+        'username': trimmedName,
+        'profilePic': photoUrl,
+        'updatedAt': FieldValue.serverTimestamp(),
+      },
+      SetOptions(merge: true),
+    );
+  }
+}import 'package:cloud_firestore/cloud_firestore.dart';
+
+enum SearchType { caption, user }
+
+class VideoSearchService {
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  Future<List>> searchVideos({
+    required String rawQuery,
+    required SearchType searchType,
+    int limit = 25,
+  }) async {
+    final String query = rawQuery.trim().toLowerCase();
+    if (query.isEmpty) {
+      return [];
+    }
+
+    final String field =
+        searchType == SearchType.caption ? 'captionLower' : 'usernameLower';
+
+    final QuerySnapshot snap = await _firestore
+        .collection('videos')
+        .orderBy(field)
+        .startAt([query])
+        .endAt(['$query\uf8ff'])
+        .limit(limit)
+        .get();
+
+    return snap.docs.map((doc) {
+      final data = doc.data() as Map<String, dynamic>;
+      return {
+        'id': doc.id,
+        ...data,
+      };
+    }).toList();
+  }
+}import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+
+class VideoDeleteService {
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final FirebaseStorage _storage = FirebaseStorage.instance;
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+
+  Future<void> _deleteStoragePathIfExists(String path) async {
+    try {
+      await _storage.ref().child(path).delete();
+    } on FirebaseException catch (e) {
+      if (e.code != 'object-not-found') {
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> deleteOwnVideo({
+    required String videoId,
+    required String uploaderId,
+  }) async {
+    final currentUid = _auth.currentUser?.uid;
+    if (currentUid == null || currentUid != uploaderId) {
+      throw Exception('শুধুমাত্র নিজের ভিডিও ডিলিট করা যাবে');
+    }
+
+    await _deleteStoragePathIfExists('videos/$uploaderId/$videoId.mp4');
+    await _deleteStoragePathIfExists('thumbnails/$uploaderId/$videoId.jpg');
+    await _firestore.collection('videos').doc(videoId).delete();
+  }
+}import 'package:flutter/material.dart';
+import '../services/auth_service.dart';
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final AuthService _auth = AuthService();
+  final TextEditingController _phoneController = TextEditingController();
+  final TextEditingController _otpController = TextEditingController();
+
+  String? _verificationId;
+  bool _codeSent = false;
+  bool _loading = false;
+
+  void _showMsg(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  void dispose() {
+    _phoneController.dispose();
+    _otpController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('লগইন করুন')),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : SingleChildScrollView(
+                child: Column(
+                  children: [
+                    const SizedBox(height: 30),
+                    if (!_codeSent) ...[
+                      TextField(
+                        controller: _phoneController,
+                        keyboardType: TextInputType.phone,
+                        decoration: const InputDecoration(
+                          labelText: 'ফোন নম্বর (+88017...)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                          onPressed: () {
+                            setState(() => _loading = true);
+                            _auth.sendOTP(
+                              phoneNumber: _phoneController.text.trim(),
+                              onCodeSent: (verId) {
+                                setState(() {
+                                  _verificationId = verId;
+                                  _codeSent = true;
+                                  _loading = false;
+                                });
+                              },
+                              onError: (err) {
+                                setState(() => _loading = false);
+                                _showMsg(err);
+                              },
+                              onVerified: (_) {
+                                setState(() => _loading = false);
+                              },
+                            );
+                          },
+                          child: const Text('OTP পাঠান'),
+                        ),
+                      ),
+                    ] else ...[
+                      TextField(
+                        controller: _otpController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '৬ সংখ্যার OTP কোড',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                          onPressed: () async {
+                            if (_verificationId == null) return;
+                            setState(() => _loading = true);
+                            final user = await _auth.verifyOTP(
+                              verificationId: _verificationId!,
+                              smsCode: _otpController.text.trim(),
+                            );
+                            setState(() => _loading = false);
+                            if (user == null) _showMsg('ভুল OTP কোড');
+                          },
+                          child: const Text('ভেরিফাই করুন'),
+                        ),
+                      ),
+                    ],
+                    const Divider(height: 36),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        icon: const Icon(Icons.g_mobiledata),
+                        label: const Text('Google দিয়ে লগইন'),
+                        onPressed: () async {
+                          setState(() => _loading = true);
+                          final user = await _auth.signInWithGoogle();
+                          setState(() => _loading = false);
+                          if (user == null) _showMsg('Google লগইন ব্যর্থ হয়েছে');
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        icon: const Icon(Icons.facebook),
+                        label: const Text('Facebook দিয়ে লগইন'),
+                        onPressed: () async {
+                          setState(() => _loading = true);
+                          final user = await _auth.signInWithFacebook();
+                          setState(() => _loading = false);
+                          if (user == null) _showMsg('Facebook লগইন ব্যর্থ হয়েছে');
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
+}import 'dart:io';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/material.dart';
+import 'package:video_compress_next/video_compress.dart';
+import 'package:video_player/video_player.dart';
+
+class VideoUploadPreviewScreen extends StatefulWidget {
+  final File videoFile;
+
+  const VideoUploadPreviewScreen({super.key, required this.videoFile});
+
+  @override
+  State<VideoUploadPreviewScreen> createState() =>
+      _VideoUploadPreviewScreenState();
+}
+
+class _VideoUploadPreviewScreenState extends State<VideoUploadPreviewScreen> {
+  final TextEditingController _captionController = TextEditingController();
+  late final VideoPlayerController _previewController;
+
+  bool _isPreviewReady = false;
+  bool _isUploading = false;
+  String _statusText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _previewController = VideoPlayerController.file(widget.videoFile)
+      ..initialize().then((_) {
+        if (mounted) {
+          setState(() => _isPreviewReady = true);
+          _previewController.setLooping(true);
+          _previewController.play();
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _captionController.dispose();
+    _previewController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _uploadVideo() async {
+    if (_isUploading) return;
+
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('আগে লগইন করুন')),
+      );
+      return;
+    }
+
+    await _previewController.pause();
+
+    setState(() {
+      _isUploading = true;
+      _statusText = 'ভিডিও কম্প্রেস হচ্ছে...';
+    });
+
+    try {
+      final MediaInfo? compressedInfo = await VideoCompress.compressVideo(
+        widget.videoFile.path,
+        quality: VideoQuality.DefaultQuality,
+        deleteOrigin: false,
+        includeAudio: true,
+      );
+
+      final String uploadVideoPath =
+          (compressedInfo?.path != null && compressedInfo!.path!.isNotEmpty)
+              ? compressedInfo.path!
+              : widget.videoFile.path;
+
+      if (mounted) {
+        setState(() => _statusText = 'থাম্বনেইল তৈরি হচ্ছে...');
+      }
+
+      final File thumbnailFile = await VideoCompress.getFileThumbnail(
+        uploadVideoPath,
+        quality: 75,
+        position: -1,
+      );
+
+      if (mounted) {
+        setState(() => _statusText = 'ভিডিও ও থাম্বনেইল আপলোড হচ্ছে...');
+      }
+
+      final String videoId = DateTime.now().millisecondsSinceEpoch.toString();
+      final storage = FirebaseStorage.instance;
+
+      final Reference videoRef =
+          storage.ref().child('videos/${user.uid}/$videoId.mp4');
+      await videoRef.putFile(
+        File(uploadVideoPath),
+        SettableMetadata(contentType: 'video/mp4'),
+      );
+      final String videoUrl = await videoRef.getDownloadURL();
+
+      final Reference thumbRef =
+          storage.ref().child('thumbnails/${user.uid}/$videoId.jpg');
+      await thumbRef.putFile(
+        thumbnailFile,
+        SettableMetadata(contentType: 'image/jpeg'),
+      );
+      final String thumbnailUrl = await thumbRef.getDownloadURL();
+
+      final String cleanCaption = _captionController.text.trim().isEmpty
+          ? 'নতুন ভিডিও'
+          : _captionController.text.trim();
+      final String authorName =
+          (user.displayName ?? user.phoneNumber ?? 'User').trim();
+
+      await FirebaseFirestore.instance.collection('videos').doc(videoId).set({
+        'videoId': videoId,
+        'uploaderId': user.uid,
+        'uploaderName': authorName,
+        'caption': cleanCaption,
+        'captionLower': cleanCaption.toLowerCase(),
+        'usernameLower': authorName.toLowerCase(),
+        'videoUrl': videoUrl,
+        'thumbnailUrl': thumbnailUrl,
+        'likesCount': 0,
+        'commentsCount': 0,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+
+      await VideoCompress.deleteAllCache();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('ভিডিও সফলভাবে আপলোড হয়েছে!')),
+        );
+        Navigator.of(context).pop(true);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('আপলোড ব্যর্থ হয়েছে: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isUploading = false;
+          _statusText = '';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('ক্যাপশন ও আপলোড')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              height: 300,
+              decoration: BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Center(
+                child: _isPreviewReady
+                    ? AspectRatio(
+                        aspectRatio: _previewController.value.aspectRatio,
+                        child: VideoPlayer(_previewController),
+                      )
+                    : const CircularProgressIndicator(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _captionController,
+              enabled: !_isUploading,
+              maxLines: 3,
+              maxLength: 200,
+              decoration: const InputDecoration(
+                labelText: 'ক্যাপশন লিখুন',
+                hintText: 'আপনার ভিডিও সম্পর্কে কিছু লিখুন বা #হ্যাশট্যাগ দিন...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (_isUploading) ...[
+              const LinearProgressIndicator(),
+              const SizedBox(height: 8),
+              Text(
+                _statusText,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+            ],
+            ElevatedButton.icon(
+              icon: const Icon(Icons.cloud_upload),
+              label: Text(_isUploading ? 'অপেক্ষা করুন...' : 'আপলোড করুন'),
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              onPressed: _isUploading ? null : _uploadVideo,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}// --- lib/screens/edit_profile_screen.dart ---
+import 'dart:io';
+import 'package:flutter/material.dart';
+import '../services/profile_update_service.dart';
+
+class EditProfileScreen extends StatefulWidget {
+  final String currentUsername;
+  final String currentPhotoUrl;
+
+  const EditProfileScreen({
+    super.key,
+    required this.currentUsername,
+    required this.currentPhotoUrl,
+  });
+
+  @override
+  State<EditProfileScreen> createState() => _EditProfileScreenState();
+}
+
+class _EditProfileScreenState extends State<EditProfileScreen> {
+  final ProfileUpdateService _profileService = ProfileUpdateService();
+  late final TextEditingController _nameController;
+
+  File? _selectedImage;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.currentUsername);
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onPickImage() async {
+    final file = await _profileService.pickProfileImage();
+    if (file != null && mounted) {
+      setState(() => _selectedImage = file);
+    }
+  }
+
+  Future<void> _onSave() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+
+    try {
+      await _profileService.updateProfile(
+        newUsername: _nameController.text,
+        newImageFile: _selectedImage,
+        currentPhotoUrl: widget.currentPhotoUrl,
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('প্রোফাইল আপডেট হয়েছে!')),
+        );
+        Navigator.of(context).pop(true);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('আপডেট ব্যর্থ: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  ImageProvider? _resolveAvatarImage() {
+    if (_selectedImage != null) return FileImage(_selectedImage!);
+    if (widget.currentPhotoUrl.isNotEmpty) {
+      return NetworkImage(widget.currentPhotoUrl);
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final avatarImage = _resolveAvatarImage();
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('প্রোফাইল এডিট করুন')),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          children: [
+            const SizedBox(height: 16),
+            GestureDetector(
+              onTap: _saving ? null : _onPickImage,
+              child: CircleAvatar(
+                radius: 52,
+                backgroundImage: avatarImage,
+                child: avatarImage == null
+                    ? const Icon(Icons.person, size: 52)
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 20),
+            TextField(
+              controller: _nameController,
+              decoration: const InputDecoration(
+                labelText: 'ইউজারনেম / নাম',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 20),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _saving ? null : _onSave,
+                child: Text(_saving ? 'সেভ হচ্ছে...' : 'পরিবর্তন সংরক্ষণ করুন'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}// --- lib/screens/profile_screen.dart ---
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import '../services/auth_service.dart';
+import '../services/follow_service.dart';
+import '../services/video_delete_service.dart';
+import 'edit_profile_screen.dart';
+
+class ProfileScreen extends StatelessWidget {
+  final String userId;
+
+  const ProfileScreen({super.key, required this.userId});
+
+  @override
+  Widget build(BuildContext context) {
+    final String? myUid = FirebaseAuth.instance.currentUser?.uid;
+    final bool isMe = myUid == userId;
+    final FollowService followService = FollowService();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(isMe ? 'আমার প্রোফাইল' : 'প্রোফাইল'),
+        actions: [
+          if (isMe)
+            IconButton(
+              icon: const Icon(Icons.logout),
+              onPressed: () async {
+                await AuthService().signOut();
+                if (context.mounted) {
+                  Navigator.of(context).popUntil((route) => route.isFirst);
+                }
+              },
+            ),
+        ],
+      ),
+      body: StreamBuilder<DocumentSnapshot>(
+        stream: FirebaseFirestore.instance
+            .collection('users')
+            .doc(userId)
+            .snapshots(),
+        builder: (context, userSnapshot) {
+          if (!userSnapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (!userSnapshot.data!.exists) {
+            return const Center(child: Text('ইউজার প্রোফাইল পাওয়া যায়নি'));
+          }
+
+          final userData =
+              userSnapshot.data!.data() as Map<String, dynamic>? ?? {};
+          final String username = userData['username'] ?? 'User';
+          final String profilePic = userData['profilePic'] ?? '';
+          final int followersCount = (userData['followersCount'] ?? 0) as int;
+          final int followingCount = (userData['followingCount'] ?? 0) as int;
+
+          return Column(
+            children: [
+              const SizedBox(height: 16),
+              CircleAvatar(
+                radius: 42,
+                backgroundImage:
+                    profilePic.isNotEmpty ? NetworkImage(profilePic) : null,
+                child: profilePic.isEmpty
+                    ? const Icon(Icons.person, size: 42)
+                    : null,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                username,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  Text('Followers: $followersCount'),
+                  Text('Following: $followingCount'),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (isMe)
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.edit, size: 18),
+                  label: const Text('প্রোফাইল এডিট'),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => EditProfileScreen(
+                          currentUsername: username,
+                          currentPhotoUrl: profilePic,
+                        ),
+                      ),
+                    );
+                  },
+                )
+              else if (myUid != null)
+                StreamBuilder<bool>(
+                  stream: followService.isFollowingStream(userId),
+                  builder: (context, followSnap) {
+                    final bool isFollowing = followSnap.data ?? false;
+                    return ElevatedButton(
+                      onPressed: () => followService.toggleFollow(userId),
+                      child: Text(isFollowing ? 'Following' : 'Follow'),
+                    );
+                  },
+                ),
+              const Divider(height: 24),
+              Expanded(
+                child: StreamBuilder<QuerySnapshot>(
+                  stream: FirebaseFirestore.instance
+                      .collection('videos')
+                      .where('uploaderId', isEqualTo: userId)
+                      .orderBy('createdAt', descending: true)
+                      .snapshots(),
+                  builder: (context, videoSnapshot) {
+                    if (!videoSnapshot.hasData) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    final videos = videoSnapshot.data!.docs;
+                    if (videos.isEmpty) {
+                      return const Center(child: Text('কোনো ভিডিও নেই'));
+                    }
+                    return GridView.builder(
+                      padding: const EdgeInsets.all(8),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 3,
+                        crossAxisSpacing: 6,
+                        mainAxisSpacing: 6,
+                        childAspectRatio: 0.75,
+                      ),
+                      itemCount: videos.length,
+                      itemBuilder: (context, index) {
+                        final doc = videos[index];
+                        final vData = doc.data() as Map<String, dynamic>;
+                        final String thumbUrl =
+                            (vData['thumbnailUrl'] ?? '') as String;
+
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            thumbUrl.isNotEmpty
+                                ? Image.network(thumbUrl, fit: BoxFit.cover)
+                                : Container(
+                                    color: Colors.grey[900],
+                                    child: const Icon(Icons.videocam),
+                                  ),
+                            if (isMe)
+                              Positioned(
+                                top: 4,
+                                right: 4,
+                                child: IconButton(
+                                  icon: const Icon(
+                                    Icons.delete,
+                                    color: Colors.redAccent,
+                                    size: 20,
+                                  ),
+                                  onPressed: () async {
+                                    await VideoDeleteService().deleteOwnVideo(
+                                      videoId: doc.id,
+                                      uploaderId:
+                                          (vData['uploaderId'] ?? '') as String,
+                                    );
+                                  },
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}// --- lib/widgets/comments_bottom_sheet.dart ---
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
+import '../services/video_interaction_service.dart';
+
+class CommentsBottomSheet extends StatefulWidget {
+  final String videoId;
+
+  const CommentsBottomSheet({super.key, required this.videoId});
+
+  @override
+  State<CommentsBottomSheet> createState() => _CommentsBottomSheetState();
+}
+
+class _CommentsBottomSheetState extends State<CommentsBottomSheet> {
+  final VideoInteractionService _service = VideoInteractionService();
+  final TextEditingController _controller = TextEditingController();
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitComment() async {
+    if (_controller.text.trim().isEmpty || _sending) return;
+    setState(() => _sending = true);
+    try {
+      await _service.addComment(
+        videoId: widget.videoId,
+        text: _controller.text,
+      );
+      _controller.clear();
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: Container(
+        height: MediaQuery.of(context).size.height * 0.65,
+        decoration: const BoxDecoration(
+          color: Color(0xFF181818),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        ),
+        child: Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text(
+                'কমেন্টসমূহ',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: StreamBuilder<QuerySnapshot>(
+                stream: _service.commentsStream(widget.videoId),
+                builder: (context, snapshot) {
+                  if (!snapshot.hasData) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  final comments = snapshot.data!.docs;
+                  if (comments.isEmpty) {
+                    return const Center(child: Text('প্রথম কমেন্টটি আপনি করুন!'));
+                  }
+                  return ListView.builder(
+                    itemCount: comments.length,
+                    itemBuilder: (context, index) {
+                      final data =
+                          comments[index].data() as Map<String, dynamic>;
+                      return ListTile(
+                        leading: const CircleAvatar(child: Icon(Icons.person)),
+                        title: Text(data['userName'] ?? 'User'),
+                        subtitle: Text(data['text'] ?? ''),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _controller,
+                      decoration: const InputDecoration(
+                        hintText: 'একটি কমেন্ট লিখুন...',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    icon: _sending
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send),
+                    onPressed: _submitComment,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}import 'dart:io';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:video_player/video_player.dart';
+import '../services/video_interaction_service.dart';
+import '../widgets/comments_bottom_sheet.dart';
+import 'profile_screen.dart';
+import 'video_search_screen.dart';
+import 'video_upload_preview_screen.dart';
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final ImagePicker _picker = ImagePicker();
+
+  Future<void> _openUploadFlow() async {
+    final ImageSource? source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.videocam),
+              title: const Text('ক্যামেরা দিয়ে ভিডিও রেকর্ড করুন'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.video_library),
+              title: const Text('গ্যালারি থেকে ভিডিও বেছে নিন'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (source == null || !mounted) return;
+
+    final XFile? picked = await _picker.pickVideo(
+      source: source,
+      maxDuration: const Duration(seconds: 60),
+    );
+    if (picked == null || !mounted) return;
+
+    await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => VideoUploadPreviewScreen(videoFile: File(picked.path)),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final String? myUid = FirebaseAuth.instance.currentUser?.uid;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Global Video Feed'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.search),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const VideoSearchScreen()),
+              );
+            },
+          ),
+          if (myUid != null)
+            IconButton(
+              icon: const Icon(Icons.person),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ProfileScreen(userId: myUid),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _openUploadFlow,
+        child: const Icon(Icons.video_call),
+      ),
+      body: StreamBuilder<QuerySnapshot>(
+        stream: FirebaseFirestore.instance
+            .collection('videos')
+            .orderBy('createdAt', descending: true)
+            .limit(20)
+            .snapshots(),
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final docs = snapshot.data!.docs;
+          if (docs.isEmpty) {
+            return const Center(child: Text('এখনো কোনো ভিডিও নেই'));
+          }
+
+          final items = docs.map((d) {
+            final map = d.data() as Map<String, dynamic>;
+            return {
+              'videoId': d.id,
+              ...map,
+            };
+          }).toList();
+
+          return _PreloadVideoFeed(videos: items);
+        },
+      ),
+    );
+  }
+}
+
+class _PreloadVideoFeed extends StatefulWidget {
+  final List> videos;
+
+  const _PreloadVideoFeed({required this.videos});
+
+  @override
+  State<_PreloadVideoFeed> createState() => _PreloadVideoFeedState();
+}
+
+class _PreloadVideoFeedState extends State<_PreloadVideoFeed> {
+  final Map<int, VideoPlayerController> _controllers = {};
+  final VideoInteractionService _interaction = VideoInteractionService();
+  int _currentIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncControllers(0);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PreloadVideoFeed oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_currentIndex >= widget.videos.length) {
+      _currentIndex = 0;
+    }
+    _syncControllers(_currentIndex);
+  }
+
+  Future<void> _initController(int index) async {
+    if (index < 0 || index >= widget.videos.length) return;
+    if (_controllers.containsKey(index)) return;
+
+    final String url = (widget.videos[index]['videoUrl'] ?? '') as String;
+    if (url.isEmpty) return;
+
+    final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+    _controllers[index] = controller;
+
+    try {
+      await controller.initialize();
+      await controller.setLooping(true);
+      if (index == _currentIndex && mounted) {
+        await controller.play();
+      }
+      if (mounted) setState(() {});
+    } catch (_) {}
+  }
+
+  void _syncControllers(int activeIndex) {
+    final Set<int> keepIndices = {
+      activeIndex,
+      activeIndex - 1,
+      activeIndex + 1,
+    };
+
+    for (final idx in keepIndices) {
+      if (idx >= 0 && idx < widget.videos.length) {
+        _initController(idx);
+      }
+    }
+
+    _controllers.forEach((idx, controller) {
+      if (idx == activeIndex) {
+        if (controller.value.isInitialized && !controller.value.isPlaying) {
+          controller.play();
+        }
+      } else {
+        if (controller.value.isPlaying) {
+          controller.pause();
+        }
+      }
+    });
+
+    final List<int> toRemove = _controllers.keys
+        .where((idx) => !keepIndices.contains(idx))
+        .toList();
+
+    for (final idx in toRemove) {
+      _controllers[idx]?.dispose();
+      _controllers.remove(idx);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    _controllers.clear();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PageView.builder(
+      scrollDirection: Axis.vertical,
+      itemCount: widget.videos.length,
+      onPageChanged: (index) {
+        setState(() => _currentIndex = index);
+        _syncControllers(index);
+      },
+      itemBuilder: (context, index) {
+        final data = widget.videos[index];
+        final controller = _controllers[index];
+        final isReady = controller != null && controller.value.isInitialized;
+
+        final String videoId = (data['videoId'] ?? '') as String;
+        final String uploaderId = (data['uploaderId'] ?? '') as String;
+        final String uploaderName = (data['uploaderName'] ?? 'User') as String;
+        final String caption = (data['caption'] ?? '') as String;
+        final int likesCount = (data['likesCount'] ?? 0) as int;
+        final int commentsCount = (data['commentsCount'] ?? 0) as int;
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Center(
+              child: isReady
+                  ? AspectRatio(
+                      aspectRatio: controller.value.aspectRatio,
+                      child: VideoPlayer(controller),
+                    )
+                  : const CircularProgressIndicator(),
+            ),
+            Positioned(
+              right: 12,
+              bottom: 84,
+              child: Column(
+                children: [
+                  StreamBuilder<bool>(
+                    stream: _interaction.isLikedStream(videoId),
+                    builder: (context, snap) {
+                      final isLiked = snap.data ?? false;
+                      return Column(
+                        children: [
+                          IconButton(
+                            iconSize: 32,
+                            icon: Icon(
+                              isLiked ? Icons.favorite : Icons.favorite_border,
+                              color: isLiked ? Colors.red : Colors.white,
+                            ),
+                            onPressed: () => _interaction.toggleLike(videoId),
+                          ),
+                          Text('$likesCount'),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  IconButton(
+                    iconSize: 32,
+                    icon: const Icon(Icons.comment, color: Colors.white),
+                    onPressed: () {
+                      showModalBottomSheet(
+                        context: context,
+                        isScrollControlled: true,
+                        backgroundColor: Colors.transparent,
+                        builder: (_) => CommentsBottomSheet(videoId: videoId),
+                      );
+                    },
+                  ),
+                  Text('$commentsCount'),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 16,
+              bottom: 32,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  GestureDetector(
+                    onTap: uploaderId.isEmpty
+                        ? null
+                        : () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => ProfileScreen(userId: uploaderId),
+                              ),
+                            );
+                          },
+                    child: Text(
+                      '@$uploaderName',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(caption, style: const TextStyle(fontSize: 14)),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}// --- lib/screens/video_search_screen.dart ---
+import 'package:flutter/material.dart';
+import '../services/video_search_service.dart';
+
+class VideoSearchScreen extends StatefulWidget {
+  const VideoSearchScreen({super.key});
+
+  @override
+  State<VideoSearchScreen> createState() => _VideoSearchScreenState();
+}
+
+class _VideoSearchScreenState extends State<VideoSearchScreen> {
+  final VideoSearchService _searchService = VideoSearchService();
+  final TextEditingController _searchController = TextEditingController();
+
+  SearchType _selectedType = SearchType.caption;
+  List> _results = [];
+  bool _loading = false;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _performSearch() async {
+    final text = _searchController.text.trim();
+    if (text.isEmpty) {
+      setState(() => _results = []);
+      return;
+    }
+
+    setState(() => _loading = true);
+    try {
+      final items = await _searchService.searchVideos(
+        rawQuery: text,
+        searchType: _selectedType,
+      );
+      if (mounted) setState(() => _results = items);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: TextField(
+          controller: _searchController,
+          autofocus: true,
+          textInputAction: TextInputAction.search,
+          onSubmitted: (_) => _performSearch(),
+          decoration: InputDecoration(
+            hintText: _selectedType == SearchType.caption
+                ? 'ক্যাপশন খুঁজুন...'
+                : 'ইউজার খুঁজুন...',
+            border: InputBorder.none,
+            suffixIcon: IconButton(
+              icon: const Icon(Icons.search),
+              onPressed: _performSearch,
+            ),
+          ),
+        ),
+      ),
+      body: Column(
+        children: [
+          Row(
+            children: [
+              const SizedBox(width: 12),
+              ChoiceChip(
+                label: const Text('ক্যাপশন'),
+                selected: _selectedType == SearchType.caption,
+                onSelected: (v) {
+                  if (v) {
+                    setState(() => _selectedType = SearchType.caption);
+                    _performSearch();
+                  }
+                },
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('ইউজার'),
+                selected: _selectedType == SearchType.user,
+                onSelected: (v) {
+                  if (v) {
+                    setState(() => _selectedType = SearchType.user);
+                    _performSearch();
+                  }
+                },
+              ),
+            ],
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : ListView.builder(
+                    itemCount: _results.length,
+                    itemBuilder: (context, index) {
+                      final item = _results[index];
+                      final thumbUrl = (item['thumbnailUrl'] ?? '') as String;
+                      return ListTile(
+                        leading: thumbUrl.isNotEmpty
+                            ? Image.network(thumbUrl, width: 48, fit: BoxFit.cover)
+                            : const Icon(Icons.play_arrow),
+                        title: Text('${item['caption'] ?? ''}'),
+                        subtitle: Text('@${item['uploaderName'] ?? 'User'}'),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
